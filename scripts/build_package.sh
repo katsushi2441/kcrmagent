@@ -7,7 +7,7 @@ stamp=$(date +%Y%m%d)
 zip="outputs/kcrmagent-${stamp}.zip"
 rm -f "$zip"
 zip -r "$zip" \
-  public/kcrmagent.php public/kcrmagent_config.php.example \
+  public/kcrmagent.php public/kcrmagent_mcp.php public/kcrmagent_config.php.example \
   scripts/check_kcrmagent.php \
   README.md LICENSE \
   -x '*.sqlite' -x '*.log' >/dev/null

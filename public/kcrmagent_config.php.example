@@ -23,6 +23,12 @@ define('KCA_PASSWORD_HASH', '');        // php -r "echo password_hash('パスワ
 // 空にするとAPIは無効。台帳への反映は必ず管理画面での承認が必要です。
 define('KCA_API_TOKEN', '');
 
+// ---- AI（MCP）からの窓口 ----
+// Claude などの AI が、会社・商談・活動・承認待ちの下書きを読み、日報を出せます（README の「AI（MCP）からの窓口」）。
+// 日報は下書きになるだけで、台帳に入るのは人の承認だけです。上の KCA_API_TOKEN とは別の合言葉にしてください（読む権限があるため）。
+// 空なら窓口は閉じています。作り方: php -r 'echo bin2hex(random_bytes(32));'
+define('KCA_MCP_TOKEN', '');
+
 // ---- AI(OpenAI互換API) ----
 // 既定はDeepSeek。OpenAI等に変える場合は KCA_API_BASE と KCA_MODEL を差し替えるだけ。
 define('KCA_API_BASE', 'https://api.deepseek.com');

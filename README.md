@@ -30,6 +30,28 @@ demo/                              デモ環境の設定一式
 
 要件: PHP 7.0+ / pdo_sqlite / curl。データは `kca_data/` に保存(このフォルダごとバックアップ)。
 
+## AI（MCP）からの窓口（2026-12-03）
+
+Claude Code・Claude Desktop・Codex などの AI から、台帳を読み、日報を出せます。
+
+- **できること**：会社・商談（期日を過ぎたものに印）・活動・承認待ちの下書きを読む、言葉で探す、日報を出す（いつもの流れで下書きになる）
+- **できないこと**：下書きの承認・却下、台帳の直接の書き換え。関門（`kca_can`）の `mcp` は `read` と `report.create` だけ
+- **使い方の例**：「期日を過ぎている商談と、最後の活動を一覧にして」「今日の訪問の日報を出しておいて」
+- **記録**：呼び出しは監査ログに `actor=mcp` で残る
+
+1. サーバー側：`kcrmagent_config.php` に `define('KCA_MCP_TOKEN', '…');`（空なら閉じている。`KCA_API_TOKEN` とは別にする）
+2. 手元の PC：`public/kcrmagent_mcp.php` を置いて登録する（PHP と curl が要る）
+
+```bash
+claude mcp add kcrmagent \
+  -e KCA_URL=https://example.co.jp/crm/kcrmagent.php \
+  -e KCA_TOKEN=（サーバーに入れた合言葉） \
+  -e KCA_AGENT=Claude \
+  -- php /path/to/kcrmagent_mcp.php
+```
+
+道具：`kca_companies`・`kca_deals`・`kca_activities`・`kca_drafts`・`kca_search`・`kca_report`（`KCA_MCP_READONLY=1` で出さない）
+
 ## 外部API(メール転送・チャット連携)
 
 ```

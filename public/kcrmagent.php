@@ -144,6 +144,7 @@ function kca_can($actor, $action) {
     $rules = array(
         'ai'   => array('draft.create'),
         'api'  => array('report.create'),
+        'mcp'  => array('read', 'report.create'),   // AI（MCP）の窓口（2026-12-03）。読むのと日報を出すだけ。下書きの承認・台帳の書き換えはできない
         'user' => array('report.create', 'draft.create', 'draft.approve', 'draft.reject',
                         'company.create', 'deal.set_stage'),
     );
@@ -534,6 +535,78 @@ function kca_csrf_ok() {
 if (isset($_GET['api'])) {
     $api = (string)$_GET['api'];
     if ($api === 'health') { kca_json_out(200, array('ok' => 1, 'app' => 'kcrmagent')); }
+    /* ---- AI（MCP）からの窓口（2026-12-03）。合言葉は KCA_MCP_TOKEN（未定義・空なら閉じている＝404）。
+     * 読む（会社・商談・活動・承認待ちの下書き・言葉で探す）と、日報を出す（いつもの流れで下書きになるだけ）。承認・台帳の書き換えはできない。
+     * 手元の PC の kcrmagent_mcp.php（MCP のブリッジ）が呼ぶ。呼び出しは監査ログに actor=mcp で残す。 */
+    if ($api === 'mcp') {
+        $tok = defined('KCA_MCP_TOKEN') ? (string)KCA_MCP_TOKEN : '';
+        if ($tok === '') { kca_json_out(404, array('ok' => false, 'error' => 'AI の窓口は閉じています（KCA_MCP_TOKEN が空）')); }
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') { kca_json_out(405, array('ok' => false, 'error' => 'POST で呼んでください')); }
+        $ip = isset($_SERVER['REMOTE_ADDR']) ? $_SERVER['REMOTE_ADDR'] : '0.0.0.0';
+        $sent = isset($_SERVER['HTTP_X_KCA_MCP_TOKEN']) ? (string)$_SERVER['HTTP_X_KCA_MCP_TOKEN'] : '';
+        if ($sent === '' || !hash_equals($tok, $sent)) {
+            if (!kca_rate_ok('mcpfail|' . $ip)) { kca_json_out(429, array('ok' => false, 'error' => '合言葉の間違いが続いたため、しばらく止めています')); }
+            kca_json_out(401, array('ok' => false, 'error' => '合言葉（トークン）が違います'));
+        }
+        $in = json_decode((string)file_get_contents('php://input'), true);
+        if (!is_array($in)) { kca_json_out(400, array('ok' => false, 'error' => '本文は JSON で送ってください')); }
+        $cmd = (string)(isset($in['cmd']) ? $in['cmd'] : '');
+        $a = (isset($in['args']) && is_array($in['args'])) ? $in['args'] : array();
+        $agent = mb_substr(trim((string)(isset($in['agent']) ? $in['agent'] : 'AI')) ?: 'AI', 0, 40, 'UTF-8');
+        $pdo = kca_pdo();
+        $stages = kca_stages(); $closed = array_slice($stages, -2);
+        try {
+            switch ($cmd) {
+                case 'companies':
+                    kca_assert('mcp', 'read');
+                    $rows = $pdo->query("SELECT c.id, c.name, c.note, (SELECT COUNT(*) FROM deals d WHERE d.company_id=c.id) deals, (SELECT MAX(at_date) FROM activities a WHERE a.company_id=c.id) last_activity FROM companies c ORDER BY c.name LIMIT 1000")->fetchAll(PDO::FETCH_ASSOC);
+                    $res = array('companies' => $rows); $sum = count($rows) . '社'; break;
+                case 'deals':
+                    kca_assert('mcp', 'read');
+                    $w = array(); $args = array();
+                    if (!empty($a['stage'])) { $w[] = 'd.stage=?'; $args[] = (string)$a['stage']; }
+                    elseif (empty($a['include_closed'])) { $w[] = 'd.stage NOT IN (' . implode(',', array_fill(0, count($closed), '?')) . ')'; $args = array_merge($args, $closed); }
+                    if (!empty($a['company'])) { $w[] = 'c.name LIKE ?'; $args[] = '%' . (string)$a['company'] . '%'; }
+                    $st = $pdo->prepare("SELECT d.id, c.name company, d.title, d.stage, d.amount, d.next_action, d.next_date, d.updated_at FROM deals d JOIN companies c ON c.id=d.company_id" . ($w ? ' WHERE ' . implode(' AND ', $w) : '') . " ORDER BY d.next_date='' , d.next_date, d.updated_at DESC LIMIT 500");
+                    $st->execute($args); $rows = $st->fetchAll(PDO::FETCH_ASSOC);
+                    $today = date('Y-m-d');
+                    foreach ($rows as &$r) { $r['overdue'] = ($r['next_date'] !== '' && $r['next_date'] < $today && !in_array($r['stage'], $closed, true)); } unset($r);
+                    $res = array('stages' => $stages, 'deals' => $rows); $sum = count($rows) . '件の商談'; break;
+                case 'activities':
+                    kca_assert('mcp', 'read');
+                    $lim = max(1, min(500, (int)(isset($a['limit']) ? $a['limit'] : 50)));
+                    $w = ''; $args = array();
+                    if (!empty($a['company'])) { $w = ' WHERE c.name LIKE ?'; $args[] = '%' . (string)$a['company'] . '%'; }
+                    $st = $pdo->prepare("SELECT a.at_date, c.name company, d.title deal, a.type, a.content FROM activities a JOIN companies c ON c.id=a.company_id LEFT JOIN deals d ON d.id=a.deal_id$w ORDER BY a.at_date DESC, a.id DESC LIMIT $lim");
+                    $st->execute($args); $res = array('activities' => $st->fetchAll(PDO::FETCH_ASSOC)); $sum = count($res['activities']) . '件の活動'; break;
+                case 'drafts':
+                    kca_assert('mcp', 'read');
+                    $rows = $pdo->query("SELECT d.id, d.ops_json, d.warns_json, d.created_at, i.raw report FROM drafts d JOIN inbox i ON i.id=d.inbox_id WHERE d.status='pending' ORDER BY d.id DESC LIMIT 100")->fetchAll(PDO::FETCH_ASSOC);
+                    foreach ($rows as &$r) { $r['ops'] = json_decode($r['ops_json'], true); $r['warns'] = json_decode($r['warns_json'], true); unset($r['ops_json'], $r['warns_json']); } unset($r);
+                    $res = array('drafts' => $rows, 'note' => '承認・却下は管理画面で人が行います'); $sum = '承認待ち ' . count($rows) . '件'; break;
+                case 'search':
+                    kca_assert('mcp', 'read');
+                    $q = trim((string)(isset($a['q']) ? $a['q'] : '')); if ($q === '') { throw new InvalidArgumentException('q（探す言葉）を入れてください'); }
+                    $like = '%' . $q . '%';
+                    $st = $pdo->prepare("SELECT 'company' kind, id, name title, note detail FROM companies WHERE name LIKE ? OR note LIKE ? UNION ALL SELECT 'deal', d.id, d.title, c.name || ' / ' || d.stage FROM deals d JOIN companies c ON c.id=d.company_id WHERE d.title LIKE ? OR d.next_action LIKE ? UNION ALL SELECT 'activity', a.id, a.at_date || ' ' || c.name, a.content FROM activities a JOIN companies c ON c.id=a.company_id WHERE a.content LIKE ? LIMIT 100");
+                    $st->execute(array($like, $like, $like, $like, $like)); $res = array('q' => $q, 'hits' => $st->fetchAll(PDO::FETCH_ASSOC)); $sum = '「' . $q . '」' . count($res['hits']) . '件'; break;
+                case 'report':
+                    if (!kca_rate_ok($ip)) { kca_json_out(429, array('ok' => false, 'error' => '利用が集中しています。1時間ほど空けてください')); }
+                    $r = kca_pipeline('mcp', isset($a['report']) ? (string)$a['report'] : '', 'mcp');
+                    if (isset($r['error'])) { throw new InvalidArgumentException($r['error']); }
+                    $res = array('draft_id' => $r['draft_id'], 'ops' => $r['ops'], 'warns' => $r['warns'], 'note' => '下書きを作りました。台帳への反映は、管理画面で人が承認したときだけです'); $sum = '日報→下書き#' . $r['draft_id']; break;
+                default:
+                    throw new InvalidArgumentException('知らない操作です: ' . $cmd);
+            }
+            kca_audit('mcp', 'mcp.' . $cmd, $agent . ' ' . mb_substr(json_encode($a, JSON_UNESCAPED_UNICODE), 0, 200, 'UTF-8') . ' → ' . $sum);
+            kca_json_out(200, array('ok' => true, 'result' => $res));
+        } catch (InvalidArgumentException $e) {
+            kca_audit('mcp', 'mcp.' . $cmd, $agent . ' ✕ ' . $e->getMessage());
+            kca_json_out(400, array('ok' => false, 'error' => $e->getMessage()));
+        } catch (KcaDenied $e) {
+            kca_json_out(403, array('ok' => false, 'error' => $e->getMessage()));
+        }
+    }
     if ($api === 'report') {
         if ($_SERVER['REQUEST_METHOD'] !== 'POST') { kca_json_out(405, array('error' => 'POSTで送信してください')); }
         $tok = isset($_SERVER['HTTP_X_KCA_TOKEN']) ? $_SERVER['HTTP_X_KCA_TOKEN'] : '';
