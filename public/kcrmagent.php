@@ -43,6 +43,9 @@ if (!defined('KCA_RATE_PER_HOUR')) { define('KCA_RATE_PER_HOUR', 20); }
 if (!defined('KCA_INPUT_MAX'))     { define('KCA_INPUT_MAX', 2000); }
 if (!defined('KCA_DEMO'))          { define('KCA_DEMO', false); }
 if (!defined('KCA_DATA_DIR'))      { define('KCA_DATA_DIR', __DIR__ . '/kca_data'); }
+// アドレス帳（2026-12-15）: 会社の区分と、メールの記録を取り込む入口の合言葉（空なら閉じている）
+if (!defined('KCA_KINDS'))         { define('KCA_KINDS', '仕入先,取り扱いの相談,お客様,見込み先,士業,その他'); }
+if (!defined('KCA_SYNC_TOKEN'))    { define('KCA_SYNC_TOKEN', ''); }
 
 /* ================= ユーティリティ ================= */
 
@@ -56,6 +59,7 @@ function kca_json_out($code, $data) {
 }
 
 function kca_stages() { return array_values(array_filter(array_map('trim', explode(',', KCA_STAGES)))); }
+function kca_kinds() { return array_values(array_filter(array_map('trim', explode(',', KCA_KINDS)))); }
 function kca_act_types() { return array_values(array_filter(array_map('trim', explode(',', KCA_ACT_TYPES)))); }
 
 function kca_rate_max() { $n = (int)KCA_RATE_PER_HOUR; if (KCA_DEMO) { $n = min($n, 8); } return $n; }
@@ -121,6 +125,28 @@ function kca_schema($pdo) {
     $pdo->exec("CREATE TABLE IF NOT EXISTS audit(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ts TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL)");
+    /* アドレス帳（2026-12-15）: 会社の区分・受信箱のフォルダ、担当者とメールアドレス、送ったメールの記録 */
+    $cols = $pdo->query('PRAGMA table_info(companies)')->fetchAll(PDO::FETCH_COLUMN, 1);
+    if (!in_array('kind', $cols, true))   { $pdo->exec("ALTER TABLE companies ADD COLUMN kind TEXT NOT NULL DEFAULT ''"); }
+    if (!in_array('folder', $cols, true)) { $pdo->exec("ALTER TABLE companies ADD COLUMN folder TEXT NOT NULL DEFAULT ''"); }
+    $pdo->exec("CREATE TABLE IF NOT EXISTS contacts(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        company_id INTEGER REFERENCES companies(id),
+        name TEXT NOT NULL DEFAULT '', email TEXT NOT NULL UNIQUE, title TEXT NOT NULL DEFAULT '',
+        met TEXT NOT NULL DEFAULT '',            -- どこで知り合ったか（展示会の名前と日付など）
+        source TEXT NOT NULL DEFAULT '',         -- sent（送ったメールから）／card（名刺）／manual
+        no_mail INTEGER NOT NULL DEFAULT 0,      -- 1 なら案内を送らない（配信停止・届かない・取引終了）
+        no_mail_reason TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL)");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS mail_log(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        message_id TEXT NOT NULL, contact_id INTEGER NOT NULL REFERENCES contacts(id),
+        company_id INTEGER REFERENCES companies(id),
+        role TEXT NOT NULL DEFAULT 'to',         -- to／cc
+        sent_at TEXT NOT NULL, subject TEXT NOT NULL DEFAULT '',
+        campaign TEXT NOT NULL DEFAULT '',       -- 案内の名前（書籍紹介『AIシステム基盤の作り方』など）。普段のやりとりは空
+        created_at TEXT NOT NULL, UNIQUE(message_id, contact_id))");
+    $pdo->exec("CREATE INDEX IF NOT EXISTS ix_mail_log_campaign ON mail_log(campaign, contact_id)");
 }
 
 function kca_now() { return date('Y-m-d H:i:s'); }
@@ -145,8 +171,11 @@ function kca_can($actor, $action) {
         'ai'   => array('draft.create'),
         'api'  => array('report.create'),
         'mcp'  => array('read', 'report.create'),   // AI（MCP）の窓口（2026-12-03）。読むのと日報を出すだけ。下書きの承認・台帳の書き換えはできない
+        // メールの記録の取り込み（?api=sync・合言葉 KCA_SYNC_TOKEN・2026-12-15）。送ったメールの事実（宛先・日時・件名）を写すだけ。
+        // 会社・担当者を足し、送った記録を残せる。区分・フォルダ・送らない印の書き換え、商談・下書きには触れない
+        'sync' => array('company.create', 'contact.upsert', 'mail.log'),
         'user' => array('report.create', 'draft.create', 'draft.approve', 'draft.reject',
-                        'company.create', 'deal.set_stage'),
+                        'company.create', 'deal.set_stage', 'company.edit', 'contact.upsert', 'contact.edit'),
     );
     return isset($rules[$actor]) && in_array($action, $rules[$actor], true);
 }
@@ -176,6 +205,103 @@ function kca_company_create($actor, $name, $note = '') {
     $id = (int)$pdo->lastInsertId();
     kca_audit($actor, 'company.create', $name);
     return $id;
+}
+
+/* ================= アドレス帳（2026-12-15） ================= */
+
+function kca_email_norm($e) { return strtolower(trim((string)$e)); }
+
+/**
+ * 担当者を足す（同じメールアドレスがあれば、空の項目だけ埋める。人が直した名前・会社・知り合った場所は上書きしない）。
+ * $c: email（必須）・name・company・title・met・source・kind・folder（kind と folder は、会社が新しく作られたときだけ入れる）
+ */
+function kca_contact_upsert($actor, array $c) {
+    kca_assert($actor, 'contact.upsert');
+    $pdo = kca_pdo();
+    $email = kca_email_norm(isset($c['email']) ? $c['email'] : '');
+    if (!filter_var($email, FILTER_VALIDATE_EMAIL)) { throw new InvalidArgumentException('メールアドレスが正しくありません: ' . $email); }
+    $cid = null;
+    $co = trim(isset($c['company']) ? (string)$c['company'] : '');
+    if ($co !== '') {
+        $ex = kca_company_find($pdo, $co);
+        if ($ex) { $cid = (int)$ex['id']; }
+        else {
+            $cid = kca_company_create($actor, $co);
+            $st = $pdo->prepare('UPDATE companies SET kind=?, folder=? WHERE id=?');
+            $st->execute(array(mb_substr(trim(isset($c['kind']) ? (string)$c['kind'] : ''), 0, 40, 'UTF-8'), mb_substr(trim(isset($c['folder']) ? (string)$c['folder'] : ''), 0, 120, 'UTF-8'), $cid));
+        }
+    }
+    $f = function ($k, $n) use ($c) { return mb_substr(trim(isset($c[$k]) ? (string)$c[$k] : ''), 0, $n, 'UTF-8'); };
+    $st = $pdo->prepare('SELECT * FROM contacts WHERE email=?'); $st->execute(array($email));
+    $row = $st->fetch(PDO::FETCH_ASSOC);
+    if ($row) {
+        $set = array(); $args = array();
+        foreach (array('name' => 80, 'title' => 80, 'met' => 120, 'source' => 20) as $k => $n) {
+            if ((string)$row[$k] === '' && $f($k, $n) !== '') { $set[] = "$k=?"; $args[] = $f($k, $n); }
+        }
+        if ($row['company_id'] === null && $cid) { $set[] = 'company_id=?'; $args[] = $cid; }
+        if ($set) {
+            $set[] = 'updated_at=?'; $args[] = kca_now(); $args[] = (int)$row['id'];
+            $pdo->prepare('UPDATE contacts SET ' . implode(',', $set) . ' WHERE id=?')->execute($args);
+            kca_audit($actor, 'contact.upsert', $email . ' を埋めた');
+        }
+        return (int)$row['id'];
+    }
+    $st = $pdo->prepare('INSERT INTO contacts(company_id,name,email,title,met,source,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)');
+    $st->execute(array($cid, $f('name', 80), $email, $f('title', 80), $f('met', 120), $f('source', 20), kca_now(), kca_now()));
+    $id = (int)$pdo->lastInsertId();   // 監査ログより先に読む（後だと監査ログの番号になる）
+    kca_audit($actor, 'contact.upsert', $email . ' を足した');
+    return $id;
+}
+
+/** 送ったメールを1通記録する（同じ Message-ID と宛先は1回だけ）。会社の活動にも「メール」で1行残す（1通につき会社ごとに1行） */
+function kca_mail_log($actor, array $m) {
+    kca_assert($actor, 'mail.log');
+    $pdo = kca_pdo();
+    $mid = trim(isset($m['message_id']) ? (string)$m['message_id'] : '');
+    $email = kca_email_norm(isset($m['email']) ? $m['email'] : '');
+    $at = trim(isset($m['sent_at']) ? (string)$m['sent_at'] : '');
+    if ($mid === '' || $email === '' || !preg_match('/^\d{4}-\d{2}-\d{2}( \d{2}:\d{2}(:\d{2})?)?$/', $at)) { throw new InvalidArgumentException('message_id・email・sent_at（YYYY-MM-DD HH:MM）が要ります'); }
+    $st = $pdo->prepare('SELECT id, company_id FROM contacts WHERE email=?'); $st->execute(array($email));
+    $ct = $st->fetch(PDO::FETCH_ASSOC);
+    if (!$ct) { throw new InvalidArgumentException('担当者がいません（先に contacts で足す）: ' . $email); }
+    $subject = mb_substr(trim(isset($m['subject']) ? (string)$m['subject'] : ''), 0, 200, 'UTF-8');
+    $campaign = mb_substr(trim(isset($m['campaign']) ? (string)$m['campaign'] : ''), 0, 80, 'UTF-8');
+    $role = (isset($m['role']) && $m['role'] === 'cc') ? 'cc' : 'to';
+    $st = $pdo->prepare('INSERT OR IGNORE INTO mail_log(message_id,contact_id,company_id,role,sent_at,subject,campaign,created_at) VALUES(?,?,?,?,?,?,?,?)');
+    $st->execute(array($mid, (int)$ct['id'], $ct['company_id'], $role, $at, $subject, $campaign, kca_now()));
+    if ($st->rowCount() === 0) { return false; }
+    if ($ct['company_id']) {   // 会社のタイムラインに1行（同じメールで同じ会社の2人目以降は足さない）
+        $q = $pdo->prepare('SELECT COUNT(*) FROM mail_log WHERE message_id=? AND company_id=?'); $q->execute(array($mid, $ct['company_id']));
+        if ((int)$q->fetchColumn() === 1) {
+            $pdo->prepare('INSERT INTO activities(company_id,deal_id,type,content,at_date,created_at) VALUES(?,?,?,?,?,?)')
+                ->execute(array((int)$ct['company_id'], null, 'メール', '送信: ' . ($campaign !== '' ? '【' . $campaign . '】' : '') . $subject, substr($at, 0, 10), kca_now()));
+        }
+    }
+    return true;
+}
+
+/** アドレス帳の一覧（画面と MCP が同じものを使う）。$f: kind・campaign_not（この案内をまだ送っていない人）・campaign（送った人）・met・q・include_no_mail */
+function kca_contacts_list($pdo, array $f, $limit = 2000) {
+    $w = array(); $args = array();
+    if (!empty($f['kind']))     { $w[] = 'co.kind=?'; $args[] = (string)$f['kind']; }
+    if (!empty($f['met']))      { $w[] = 'ct.met LIKE ?'; $args[] = '%' . (string)$f['met'] . '%'; }
+    if (!empty($f['q']))        { $w[] = '(ct.name LIKE ? OR ct.email LIKE ? OR co.name LIKE ? OR ct.note LIKE ?)'; $l = '%' . (string)$f['q'] . '%'; array_push($args, $l, $l, $l, $l); }
+    if (!empty($f['campaign_not'])) { $w[] = 'NOT EXISTS (SELECT 1 FROM mail_log m WHERE m.contact_id=ct.id AND m.campaign=?)'; $args[] = (string)$f['campaign_not']; }
+    if (!empty($f['campaign']))     { $w[] = 'EXISTS (SELECT 1 FROM mail_log m WHERE m.contact_id=ct.id AND m.campaign=?)'; $args[] = (string)$f['campaign']; }
+    if (empty($f['include_no_mail']) && (!empty($f['campaign_not']))) { $w[] = 'ct.no_mail=0'; }
+    $sql = "SELECT ct.id, ct.name, ct.email, ct.title, ct.met, ct.source, ct.no_mail, ct.no_mail_reason, ct.note, co.id company_id, co.name company, co.kind, co.folder,
+              (SELECT MAX(sent_at) FROM mail_log m WHERE m.contact_id=ct.id) last_sent,
+              (SELECT COUNT(*) FROM mail_log m WHERE m.contact_id=ct.id) n_sent,
+              (SELECT GROUP_CONCAT(DISTINCT campaign) FROM mail_log m WHERE m.contact_id=ct.id AND campaign<>'') campaigns
+            FROM contacts ct LEFT JOIN companies co ON co.id=ct.company_id"
+         . ($w ? ' WHERE ' . implode(' AND ', $w) : '') . " ORDER BY co.kind='' , co.kind, co.name, ct.email LIMIT " . (int)$limit;
+    $st = $pdo->prepare($sql); $st->execute($args);
+    return $st->fetchAll(PDO::FETCH_ASSOC);
+}
+
+function kca_campaigns($pdo) {
+    return $pdo->query("SELECT campaign, COUNT(DISTINCT contact_id) n, MIN(sent_at) first, MAX(sent_at) last FROM mail_log WHERE campaign<>'' GROUP BY campaign ORDER BY last DESC")->fetchAll(PDO::FETCH_ASSOC);
 }
 
 /* ================= 日報の投入 ================= */
@@ -590,6 +716,19 @@ if (isset($_GET['api'])) {
                     $like = '%' . $q . '%';
                     $st = $pdo->prepare("SELECT 'company' kind, id, name title, note detail FROM companies WHERE name LIKE ? OR note LIKE ? UNION ALL SELECT 'deal', d.id, d.title, c.name || ' / ' || d.stage FROM deals d JOIN companies c ON c.id=d.company_id WHERE d.title LIKE ? OR d.next_action LIKE ? UNION ALL SELECT 'activity', a.id, a.at_date || ' ' || c.name, a.content FROM activities a JOIN companies c ON c.id=a.company_id WHERE a.content LIKE ? LIMIT 100");
                     $st->execute(array($like, $like, $like, $like, $like)); $res = array('q' => $q, 'hits' => $st->fetchAll(PDO::FETCH_ASSOC)); $sum = '「' . $q . '」' . count($res['hits']) . '件'; break;
+                case 'contacts':   // アドレス帳（2026-12-15）。campaign_not で「この案内をまだ送っていない人」（送らない印の人は除く）
+                    kca_assert('mcp', 'read');
+                    $rows = kca_contacts_list($pdo, array('kind' => isset($a['kind']) ? $a['kind'] : '', 'met' => isset($a['met']) ? $a['met'] : '', 'q' => isset($a['q']) ? $a['q'] : '',
+                        'campaign' => isset($a['campaign']) ? $a['campaign'] : '', 'campaign_not' => isset($a['campaign_not']) ? $a['campaign_not'] : ''), 1000);
+                    $res = array('kinds' => kca_kinds(), 'campaigns' => kca_campaigns($pdo), 'contacts' => $rows); $sum = count($rows) . '人'; break;
+                case 'mails':
+                    kca_assert('mcp', 'read');
+                    $w = array(); $args = array();
+                    if (!empty($a['campaign'])) { $w[] = 'm.campaign=?'; $args[] = (string)$a['campaign']; }
+                    if (!empty($a['q'])) { $w[] = '(ct.email LIKE ? OR ct.name LIKE ? OR co.name LIKE ? OR m.subject LIKE ?)'; $l = '%' . (string)$a['q'] . '%'; array_push($args, $l, $l, $l, $l); }
+                    $lim = max(1, min(1000, (int)(isset($a['limit']) ? $a['limit'] : 200)));
+                    $st = $pdo->prepare("SELECT m.sent_at, m.role, ct.email, ct.name, co.name company, co.folder, m.subject, m.campaign FROM mail_log m JOIN contacts ct ON ct.id=m.contact_id LEFT JOIN companies co ON co.id=m.company_id" . ($w ? ' WHERE ' . implode(' AND ', $w) : '') . " ORDER BY m.sent_at DESC LIMIT $lim");
+                    $st->execute($args); $res = array('mails' => $st->fetchAll(PDO::FETCH_ASSOC)); $sum = count($res['mails']) . '件の送信'; break;
                 case 'report':
                     if (!kca_rate_ok($ip)) { kca_json_out(429, array('ok' => false, 'error' => '利用が集中しています。1時間ほど空けてください')); }
                     $r = kca_pipeline('mcp', isset($a['report']) ? (string)$a['report'] : '', 'mcp');
@@ -606,6 +745,33 @@ if (isset($_GET['api'])) {
         } catch (KcaDenied $e) {
             kca_json_out(403, array('ok' => false, 'error' => $e->getMessage()));
         }
+    }
+    /* ---- 送ったメールの取り込み（2026-12-15）。合言葉は KCA_SYNC_TOKEN（空なら閉じている＝404）。
+     * 本文 {"contacts":[{email,name,company,kind,folder,met,source,title}], "mails":[{message_id,email,role,sent_at,subject,campaign}]} */
+    if ($api === 'sync') {
+        if (KCA_SYNC_TOKEN === '') { kca_json_out(404, array('ok' => false, 'error' => '取り込みの入口は閉じています（KCA_SYNC_TOKEN が空）')); }
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') { kca_json_out(405, array('ok' => false, 'error' => 'POST で呼んでください')); }
+        $ip = isset($_SERVER['REMOTE_ADDR']) ? $_SERVER['REMOTE_ADDR'] : '0.0.0.0';
+        $sent = isset($_SERVER['HTTP_X_KCA_SYNC_TOKEN']) ? (string)$_SERVER['HTTP_X_KCA_SYNC_TOKEN'] : '';
+        if ($sent === '' || !hash_equals(KCA_SYNC_TOKEN, $sent)) {
+            if (!kca_rate_ok('syncfail|' . $ip)) { kca_json_out(429, array('ok' => false, 'error' => '合言葉の間違いが続いたため、しばらく止めています')); }
+            kca_json_out(401, array('ok' => false, 'error' => '合言葉（トークン）が違います'));
+        }
+        $in = json_decode((string)file_get_contents('php://input'), true);
+        if (!is_array($in)) { kca_json_out(400, array('ok' => false, 'error' => '本文は JSON で送ってください')); }
+        $nc = 0; $nm = 0; $errs = array();
+        $pdo = kca_pdo(); $pdo->beginTransaction();
+        try {
+            foreach ((array)(isset($in['contacts']) ? $in['contacts'] : array()) as $c) {
+                try { kca_contact_upsert('sync', (array)$c); $nc++; } catch (InvalidArgumentException $e) { $errs[] = $e->getMessage(); }
+            }
+            foreach ((array)(isset($in['mails']) ? $in['mails'] : array()) as $m) {
+                try { if (kca_mail_log('sync', (array)$m)) { $nm++; } } catch (InvalidArgumentException $e) { $errs[] = $e->getMessage(); }
+            }
+            $pdo->commit();
+        } catch (Exception $e) { $pdo->rollBack(); kca_json_out(500, array('ok' => false, 'error' => $e->getMessage())); }
+        kca_audit('sync', 'sync', '担当者 ' . $nc . '・新しいメールの記録 ' . $nm . '・エラー ' . count($errs));
+        kca_json_out(200, array('ok' => true, 'contacts' => $nc, 'mails_new' => $nm, 'errors' => array_slice($errs, 0, 20)));
     }
     if ($api === 'report') {
         if ($_SERVER['REQUEST_METHOD'] !== 'POST') { kca_json_out(405, array('error' => 'POSTで送信してください')); }
@@ -662,6 +828,35 @@ if (kca_logged_in() && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['ac
             $nm = trim(isset($_POST['name']) ? (string)$_POST['name'] : '');
             if ($nm === '' || mb_strlen($nm, 'UTF-8') > 100) { $flash_err = '会社名を1〜100文字で入力してください'; }
             else { kca_company_create('user', $nm, trim(isset($_POST['note']) ? (string)$_POST['note'] : '')); $flash = '会社を追加しました'; }
+        } elseif ($act === 'contact_save') {   // アドレス帳: 担当者を足す・直す（2026-12-15）
+            kca_assert('user', 'contact.edit');
+            $pdo0 = kca_pdo();
+            $email = kca_email_norm(isset($_POST['email']) ? $_POST['email'] : '');
+            if (!filter_var($email, FILTER_VALIDATE_EMAIL)) { $flash_err = 'メールアドレスを正しく入れてください'; }
+            else {
+                $co = trim(isset($_POST['company']) ? (string)$_POST['company'] : '');
+                $cid = $co !== '' ? kca_company_create('user', $co) : null;
+                $id = (int)(isset($_POST['id']) ? $_POST['id'] : 0);
+                $v = function ($k, $n) { return mb_substr(trim(isset($_POST[$k]) ? (string)$_POST[$k] : ''), 0, $n, 'UTF-8'); };
+                $vals = array($cid, $v('name', 80), $email, $v('title', 80), $v('met', 120), !empty($_POST['no_mail']) ? 1 : 0, $v('no_mail_reason', 120), $v('note', 500), kca_now());
+                try {
+                    if ($id > 0) {
+                        $pdo0->prepare('UPDATE contacts SET company_id=?, name=?, email=?, title=?, met=?, no_mail=?, no_mail_reason=?, note=?, updated_at=? WHERE id=?')->execute(array_merge($vals, array($id)));
+                        kca_audit('user', 'contact.edit', $email); $flash = '担当者を直しました';
+                    } else {
+                        $pdo0->prepare("INSERT INTO contacts(company_id,name,email,title,met,no_mail,no_mail_reason,note,updated_at,source,created_at) VALUES(?,?,?,?,?,?,?,?,?,'manual',?)")->execute(array_merge($vals, array(kca_now())));
+                        kca_audit('user', 'contact.edit', $email . ' を足した'); $flash = '担当者を足しました';
+                    }
+                } catch (PDOException $e) { $flash_err = '同じメールアドレスの担当者がもういます'; }
+            }
+        } elseif ($act === 'company_meta') {   // 会社の区分・受信箱のフォルダ（2026-12-15）
+            kca_assert('user', 'company.edit');
+            $kind = (string)(isset($_POST['kind']) ? $_POST['kind'] : '');
+            if ($kind !== '' && !in_array($kind, kca_kinds(), true)) { $flash_err = '知らない区分です'; }
+            else {
+                kca_pdo()->prepare('UPDATE companies SET kind=?, folder=? WHERE id=?')->execute(array($kind, mb_substr(trim((string)(isset($_POST['folder']) ? $_POST['folder'] : '')), 0, 120, 'UTF-8'), (int)$_POST['company_id']));
+                kca_audit('user', 'company.edit', 'company#' . (int)$_POST['company_id'] . ' 区分=' . $kind); $flash = '会社の区分とフォルダを直しました';
+            }
         } elseif ($act === 'deal_stage') {
             $stage = (string)$_POST['stage'];
             if (!in_array($stage, kca_stages(), true)) { $flash_err = '不明なステージです'; }
@@ -755,7 +950,7 @@ select.stg { font-size:12.5px; padding:3px 6px; border:1px solid var(--line); bo
   <?php if (KCA_DEMO): ?><span class="demo-badge">デモ</span><?php endif; ?>
   <nav class="tabs">
     <?php
-    $tabs = array('home' => '日報と承認', 'kanban' => 'かんばん', 'companies' => '会社台帳', 'history' => '履歴');
+    $tabs = array('home' => '日報と承認', 'kanban' => 'かんばん', 'companies' => '会社台帳', 'contacts' => 'アドレス帳', 'history' => '履歴');
     foreach ($tabs as $k => $label) {
         $cls = $page === $k ? 'on' : '';
         echo '<a class="' . $cls . '" href="' . kca_h($SELF) . '?p=' . $k . '">' . kca_h($label) . '</a>';
@@ -892,6 +1087,19 @@ $nActsMonth = (int)$pdo->query("SELECT COUNT(*) FROM activities WHERE at_date >=
 <div class="card">
   <h2><?php echo kca_h($co['name']); ?></h2>
   <?php if ($co['note'] !== ''): ?><p class="muted"><?php echo kca_h($co['note']); ?></p><?php endif; ?>
+  <form method="post" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:4px 0 8px">
+    <input type="hidden" name="csrf" value="<?php echo kca_h(kca_csrf()); ?>"><input type="hidden" name="act" value="company_meta"><input type="hidden" name="company_id" value="<?php echo (int)$co['id']; ?>">
+    <label class="muted">区分 <select class="stg" name="kind"><option value="">（未設定）</option><?php foreach (kca_kinds() as $k): ?><option<?php echo $k === $co['kind'] ? ' selected' : ''; ?>><?php echo kca_h($k); ?></option><?php endforeach; ?></select></label>
+    <label class="muted">受信箱のフォルダ <input name="folder" value="<?php echo kca_h($co['folder']); ?>" placeholder="仕入先.◯◯" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px"></label>
+    <button class="btn ghost" type="submit" style="padding:5px 12px">保存</button>
+  </form>
+  <h3 style="font-size:13.5px;margin:12px 0 6px">担当者</h3>
+  <table class="list"><tr><th>名前</th><th>メール</th><th>知り合った場所</th><th>最後に送った日</th><th>送った案内</th></tr>
+  <?php foreach (kca_contacts_list($pdo, array('q' => '')) as $ct): if ((int)$ct['company_id'] !== (int)$co['id']) { continue; } ?>
+    <tr><td><a href="<?php echo kca_h($SELF); ?>?p=contacts&e=<?php echo (int)$ct['id']; ?>"><?php echo kca_h($ct['name'] ?: '（名前なし）'); ?></a><?php echo $ct['no_mail'] ? ' <span class="pill">送らない</span>' : ''; ?></td>
+        <td><?php echo kca_h($ct['email']); ?></td><td class="muted"><?php echo kca_h($ct['met']); ?></td>
+        <td class="muted"><?php echo kca_h(substr((string)$ct['last_sent'], 0, 10)); ?></td><td class="muted"><?php echo kca_h((string)$ct['campaigns']); ?></td></tr>
+  <?php endforeach; ?></table>
   <h3 style="font-size:13.5px;margin:12px 0 6px">商談</h3>
   <table class="list"><tr><th>商談名</th><th>ステージ</th><th>金額</th><th>次のアクション</th><th>更新</th></tr>
   <?php $s2 = $pdo->prepare('SELECT * FROM deals WHERE company_id=? ORDER BY updated_at DESC'); $s2->execute(array($cid));
@@ -935,6 +1143,61 @@ $nActsMonth = (int)$pdo->query("SELECT COUNT(*) FROM activities WHERE at_date >=
   </form>
 </div>
 <?php endif; ?>
+
+<?php elseif ($page === 'contacts'): ?>
+<?php
+$fk = isset($_GET['kind']) ? (string)$_GET['kind'] : ''; $fn = isset($_GET['not']) ? (string)$_GET['not'] : '';
+$fm = isset($_GET['met']) ? (string)$_GET['met'] : ''; $fq = isset($_GET['q']) ? (string)$_GET['q'] : '';
+$camps = kca_campaigns($pdo);
+$eid = isset($_GET['e']) ? (int)$_GET['e'] : -1;
+$ed = array('id' => 0, 'name' => '', 'email' => '', 'company' => '', 'title' => '', 'met' => '', 'no_mail' => 0, 'no_mail_reason' => '', 'note' => '');
+if ($eid > 0) { $st = $pdo->prepare('SELECT ct.*, co.name company FROM contacts ct LEFT JOIN companies co ON co.id=ct.company_id WHERE ct.id=?'); $st->execute(array($eid)); $ed = $st->fetch(PDO::FETCH_ASSOC) ?: $ed; }
+$rows = kca_contacts_list($pdo, array('kind' => $fk, 'campaign_not' => $fn, 'met' => $fm, 'q' => $fq));
+?>
+<?php if ($eid >= 0): ?>
+<div class="card">
+  <h2><?php echo $ed['id'] ? '担当者を直す' : '担当者を足す'; ?></h2>
+  <form method="post" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px">
+    <input type="hidden" name="csrf" value="<?php echo kca_h(kca_csrf()); ?>"><input type="hidden" name="act" value="contact_save"><input type="hidden" name="id" value="<?php echo (int)$ed['id']; ?>">
+    <?php foreach (array('name' => '名前', 'email' => 'メールアドレス', 'company' => '会社', 'title' => '役職', 'met' => '知り合った場所（例 中部ライフガードTEC 2026・11/19）', 'note' => 'メモ') as $k => $lb): ?>
+    <label class="muted"><?php echo kca_h($lb); ?><br><input name="<?php echo $k; ?>" value="<?php echo kca_h((string)$ed[$k]); ?>" style="width:100%;padding:7px;border:1.5px solid var(--line);border-radius:8px"></label>
+    <?php endforeach; ?>
+    <label class="muted"><input type="checkbox" name="no_mail" value="1"<?php echo !empty($ed['no_mail']) ? ' checked' : ''; ?>> 案内を送らない</label>
+    <label class="muted">送らない理由<br><input name="no_mail_reason" value="<?php echo kca_h((string)$ed['no_mail_reason']); ?>" placeholder="配信停止の申し出・届かない など" style="width:100%;padding:7px;border:1.5px solid var(--line);border-radius:8px"></label>
+    <div><button class="btn" type="submit">保存</button> <a href="<?php echo kca_h($SELF); ?>?p=contacts">戻る</a></div>
+  </form>
+  <?php if ($ed['id']): ?>
+  <h3 style="font-size:13.5px;margin:14px 0 6px">送ったメール</h3>
+  <table class="list"><tr><th>日時</th><th></th><th>件名</th><th>案内</th></tr>
+  <?php $st = $pdo->prepare('SELECT * FROM mail_log WHERE contact_id=? ORDER BY sent_at DESC LIMIT 200'); $st->execute(array((int)$ed['id']));
+  foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $m): ?>
+    <tr><td class="muted"><?php echo kca_h($m['sent_at']); ?></td><td class="muted"><?php echo kca_h($m['role'] === 'cc' ? 'CC' : 'To'); ?></td><td><?php echo kca_h($m['subject']); ?></td><td class="muted"><?php echo kca_h($m['campaign']); ?></td></tr>
+  <?php endforeach; ?></table>
+  <?php endif; ?>
+</div>
+<?php endif; ?>
+<div class="card">
+  <h2>アドレス帳 <span class="pill"><?php echo count($rows); ?>人</span></h2>
+  <form method="get" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+    <input type="hidden" name="p" value="contacts">
+    <select class="stg" name="kind"><option value="">区分（すべて）</option><?php foreach (kca_kinds() as $k): ?><option<?php echo $k === $fk ? ' selected' : ''; ?>><?php echo kca_h($k); ?></option><?php endforeach; ?></select>
+    <select class="stg" name="not" style="max-width:100%"><option value="">案内（指定なし）</option><?php foreach ($camps as $c): ?><option value="<?php echo kca_h($c['campaign']); ?>"<?php echo $c['campaign'] === $fn ? ' selected' : ''; ?>>まだ送っていない: <?php echo kca_h($c['campaign']); ?></option><?php endforeach; ?></select>
+    <input name="met" value="<?php echo kca_h($fm); ?>" placeholder="知り合った場所" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px">
+    <input name="q" value="<?php echo kca_h($fq); ?>" placeholder="名前・会社・メール" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px">
+    <button class="btn ghost" type="submit" style="padding:5px 12px">絞り込む</button>
+    <a class="btn" style="padding:6px 12px;text-decoration:none" href="<?php echo kca_h($SELF); ?>?p=contacts&e=0">担当者を足す</a>
+  </form>
+  <?php if ($fn !== ''): ?><p class="muted" style="margin:0 0 8px">「<?php echo kca_h($fn); ?>」をまだ送っていない人です（送らない印の人は除いています）。</p><?php endif; ?>
+  <div style="overflow-x:auto"><table class="list"><tr><th>会社</th><th>区分</th><th>名前</th><th>メール</th><th>知り合った場所</th><th>最後に送った日</th><th>送った案内</th></tr>
+  <?php foreach ($rows as $r): ?>
+  <tr><td><?php if ($r['company_id']): ?><a href="<?php echo kca_h($SELF); ?>?p=companies&c=<?php echo (int)$r['company_id']; ?>"><?php echo kca_h($r['company']); ?></a><?php else: ?>—<?php endif; ?></td>
+      <td class="muted" style="white-space:nowrap"><?php echo kca_h((string)$r['kind']); ?></td>
+      <td><a href="<?php echo kca_h($SELF); ?>?p=contacts&e=<?php echo (int)$r['id']; ?>"><?php echo kca_h($r['name'] ?: '（名前なし）'); ?></a><?php echo $r['no_mail'] ? ' <span class="pill">送らない</span>' : ''; ?></td>
+      <td><?php echo kca_h($r['email']); ?></td><td class="muted" style="min-width:9em"><?php echo kca_h($r['met']); ?></td>
+      <td class="muted" style="white-space:nowrap"><?php echo kca_h(substr((string)$r['last_sent'], 0, 10)); ?><?php echo $r['n_sent'] ? '（' . (int)$r['n_sent'] . '通）' : ''; ?></td>
+      <td class="muted" style="min-width:12em"><?php echo kca_h((string)$r['campaigns']); ?></td></tr>
+  <?php endforeach; ?></table></div>
+</div>
 
 <?php elseif ($page === 'history'): ?>
 <div class="card">

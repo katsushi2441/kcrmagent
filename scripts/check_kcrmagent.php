@@ -139,6 +139,29 @@ ok('プロンプト: 本日日付を含む', strpos($sp, date('Y-m-d')) !== fals
 ok('プロンプト: ステージ列挙を含む', strpos($sp, '提案中') !== false);
 ok('コンテキスト: 終了ステージ(受注/失注)の商談を除外', !array_filter($ctx['open_deals'], function ($d) { return $d['stage'] === '受注' || $d['stage'] === '失注'; }));
 
+// ---- アドレス帳（2026-12-15） ----
+ok('関門: syncは担当者と送信記録だけ', kca_can('sync', 'contact.upsert') && kca_can('sync', 'mail.log') && !kca_can('sync', 'contact.edit') && !kca_can('sync', 'draft.approve') && !kca_can('sync', 'deal.set_stage'));
+ok('関門: aiとmcpはアドレス帳に書けない', !kca_can('ai', 'contact.upsert') && !kca_can('mcp', 'contact.upsert') && !kca_can('mcp', 'mail.log'));
+$cA = kca_contact_upsert('sync', array('email' => 'Sato@Example.CO.JP', 'name' => '佐藤', 'company' => '株式会社テスト仕入', 'kind' => '仕入先', 'folder' => '仕入先.テスト仕入', 'met' => '中部ライフガードTEC 2026', 'source' => 'sent'));
+$cB = kca_contact_upsert('sync', array('email' => 'sato@example.co.jp', 'name' => '別名', 'company' => '別会社'));
+ok('アドレス帳: 同じアドレスは1人（大文字小文字）・名前を上書きしない', $cA === $cB && $pdo->query("SELECT name FROM contacts WHERE id=$cA")->fetchColumn() === '佐藤');
+ok('アドレス帳: 新しい会社に区分とフォルダ', $pdo->query("SELECT kind||'|'||folder FROM companies WHERE name='株式会社テスト仕入'")->fetchColumn() === '仕入先|仕入先.テスト仕入');
+kca_contact_upsert('sync', array('email' => 'suzuki@example.co.jp', 'name' => '鈴木', 'company' => '株式会社テスト仕入'));
+$bad = false; try { kca_contact_upsert('sync', array('email' => 'not-an-address')); } catch (InvalidArgumentException $e) { $bad = true; }
+ok('アドレス帳: 正しくないアドレスは断る', $bad);
+ok('送信記録: 1通目は入る', kca_mail_log('sync', array('message_id' => '<m1@x>', 'email' => 'sato@example.co.jp', 'sent_at' => '2026-12-15 03:58', 'subject' => '【ご紹介】本', 'campaign' => '書籍紹介')) === true);
+ok('送信記録: 同じ Message-ID と宛先は二重に入らない', kca_mail_log('sync', array('message_id' => '<m1@x>', 'email' => 'sato@example.co.jp', 'sent_at' => '2026-12-15 03:58', 'subject' => '【ご紹介】本', 'campaign' => '書籍紹介')) === false);
+kca_mail_log('sync', array('message_id' => '<m1@x>', 'email' => 'suzuki@example.co.jp', 'role' => 'cc', 'sent_at' => '2026-12-15 03:58', 'subject' => '【ご紹介】本', 'campaign' => '書籍紹介'));
+ok('送信記録: 同じメールで同じ会社の活動は1行', (int)$pdo->query("SELECT COUNT(*) FROM activities WHERE type='メール' AND content LIKE '%ご紹介%'")->fetchColumn() === 1);
+kca_contact_upsert('sync', array('email' => 'tanaka@example.co.jp', 'name' => '田中', 'company' => '株式会社テスト仕入'));
+$pdo->exec("UPDATE contacts SET no_mail=1 WHERE email='suzuki@example.co.jp'");
+$not = array_column(kca_contacts_list($pdo, array('campaign_not' => '書籍紹介')), 'email');
+ok('アドレス帳: まだ送っていない人（送った人と送らない印の人は除く）', in_array('tanaka@example.co.jp', $not, true) && !in_array('sato@example.co.jp', $not, true) && !in_array('suzuki@example.co.jp', $not, true));
+$c = kca_campaigns($pdo);
+ok('案内の一覧: 書籍紹介に2人', $c && $c[0]['campaign'] === '書籍紹介' && (int)$c[0]['n'] === 2);
+$bad = false; try { kca_mail_log('sync', array('message_id' => '<m2@x>', 'email' => 'nobody@example.co.jp', 'sent_at' => '2026-12-15')); } catch (InvalidArgumentException $e) { $bad = true; }
+ok('送信記録: 台帳にいない宛先は断る', $bad);
+
 // 後片付け
 foreach (glob($tmp . '/*') as $f) { @unlink($f); }
 @rmdir($tmp);

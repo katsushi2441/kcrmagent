@@ -39,6 +39,13 @@ define('KCA_MODEL',    'deepseek-chat');            // 非推論モデル推奨(
 define('KCA_STAGES',    '新規,提案中,受注,失注');    // 商談ステージ(先頭=初期値。末尾2つは終了扱い)
 define('KCA_ACT_TYPES', '訪問,電話,メール,オンライン,メモ'); // 活動の種別
 
+// ---- アドレス帳 ----
+// 会社の区分（画面で選ぶ）
+define('KCA_KINDS', '仕入先,取り扱いの相談,お客様,見込み先,士業,その他');
+// 送ったメールの記録を取り込む入口（POST {url}?api=sync・ヘッダ X-KCA-SYNC-TOKEN）。空なら閉じている。
+// 取り込めるのは担当者と送ったメールの事実だけ（区分の書き換え・送らない印・商談には触れない）
+define('KCA_SYNC_TOKEN', '');
+
 // ---- 利用制限 ----
 define('KCA_RATE_PER_HOUR', 20);    // 同一IPが1時間にAI解析できる回数(API費用の防波堤)
 define('KCA_INPUT_MAX',     2000);  // 日報1通の最大文字数

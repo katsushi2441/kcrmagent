@@ -52,6 +52,18 @@ claude mcp add kcrmagent \
 
 道具：`kca_companies`・`kca_deals`・`kca_activities`・`kca_drafts`・`kca_search`・`kca_report`（`KCA_MCP_READONLY=1` で出さない）
 
+## アドレス帳と送ったメールの記録（2026-12-15）
+
+会社の下に担当者（名前・メールアドレス・役職・知り合った場所）を置き、会社には区分（`KCA_KINDS`。仕入先・お客様など）と受信箱のフォルダ名を持たせます。
+送ったメールは1通ずつ「いつ・誰に（To/CC）・件名・何の案内か」を記録し、会社の活動タイムラインにも「メール」で1行残ります。
+
+- 画面の「アドレス帳」で、区分・知り合った場所・名前で絞り込めます。「まだ送っていない: ◯◯」を選ぶと、その案内をまだ送っていない人だけが出ます（「案内を送らない」の印を付けた人は除きます）。
+- 記録の取り込みは `POST kcrmagent.php?api=sync`（ヘッダ `X-KCA-SYNC-TOKEN` に `KCA_SYNC_TOKEN`。空なら入口は閉じています）。本文は `{"contacts":[{email,name,company,kind,folder,met,source}], "mails":[{message_id,email,role,sent_at,subject,campaign}]}`。
+  - 何度送っても同じです。同じメールアドレスは1人、同じ Message-ID と宛先は1回だけ記録します。
+  - 取り込みで書けるのは空の項目だけです。人が画面で直した名前・会社・区分・送らない印は上書きしません。
+  - 区分とフォルダが入るのは、会社が新しく作られたときだけです。
+- MCP では `kca_contacts`（`campaign_not` で「まだ送っていない人」）と `kca_mails`（送った記録）で読めます。読むだけです。
+
 ## 外部API(メール転送・チャット連携)
 
 ```
